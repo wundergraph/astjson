@@ -108,6 +108,16 @@ func (p *Parser) ParseBytesWithArena(a arena.Arena, b []byte) (*Value, error) {
 	return p.parse(nil, b2s(b))
 }
 
+// ParseBytesWithArenaNoCopy parses b with storage from a. Unescaped keys,
+// strings and numbers may point directly into b. A nil arena uses the heap.
+//
+// Keep b immutable and reachable outside the arena until the last use of
+// every value referencing it. The GC cannot see pointers in arena memory.
+// Use [Parser.ParseBytesWithArena] with a non-nil arena to reuse b sooner.
+func (p *Parser) ParseBytesWithArenaNoCopy(a arena.Arena, b []byte) (*Value, error) {
+	return p.parse(a, b2s(b))
+}
+
 func (p *Parser) parse(a arena.Arena, s string) (*Value, error) {
 	s = skipWS(s)
 
@@ -714,7 +724,7 @@ func (o *Object) Get(key string) *Value {
 // Visit calls f for each item in the o in the original order
 // of the parsed JSON.
 //
-// f cannot hold key and/or v after returning.
+// f must treat key as read-only and cannot retain key or v after returning.
 func (o *Object) Visit(f func(key []byte, v *Value)) {
 	if o == nil {
 		return
