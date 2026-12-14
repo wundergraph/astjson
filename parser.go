@@ -1,9 +1,11 @@
 package astjson
 
 import (
+	"encoding/binary"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -76,7 +78,8 @@ func (p *Parser) ParseWithArena(a arena.Arena, s string) (*Value, error) {
 
 // ParseBytes parses b containing JSON.
 //
-// The returned Value is valid until the next call to Parse*.
+// The returned Value may reference b. Do not modify b while the result is in use.
+// The result is valid until the next call to a Parse method on p.
 //
 // Use Scanner if a stream of JSON values must be parsed.
 func (p *Parser) ParseBytes(b []byte) (*Value, error) {
@@ -105,10 +108,20 @@ func (p *Parser) ParseBytesWithArena(a arena.Arena, b []byte) (*Value, error) {
 	return p.parse(nil, b2s(b))
 }
 
+// ParseBytesWithArenaNoCopy parses b with storage from a. Unescaped keys,
+// strings and numbers may point directly into b. A nil arena uses the heap.
+//
+// Keep b immutable and reachable outside the arena until the last use of
+// every value referencing it. The GC cannot see pointers in arena memory.
+// Use [Parser.ParseBytesWithArena] with a non-nil arena to reuse b sooner.
+func (p *Parser) ParseBytesWithArenaNoCopy(a arena.Arena, b []byte) (*Value, error) {
+	return p.parse(a, b2s(b))
+}
+
 func (p *Parser) parse(a arena.Arena, s string) (*Value, error) {
 	s = skipWS(s)
 
-	v, tail, err := parseValue(a, s, 0)
+	v, tail, err := parseNext(a, s, &scratchPool)
 	if err != nil {
 		return nil, NewParseError(fmt.Errorf("cannot parse JSON: %s; unparsed tail: %q", err, startEndString(tail)))
 	}
@@ -157,7 +170,43 @@ type kv struct {
 // MaxDepth is the maximum depth for nested JSON.
 const MaxDepth = 300
 
-func parseValue(a arena.Arena, s string, depth int) (*Value, string, error) {
+// Nested containers share these stacks. Only the completed slices escape the parser.
+type parseScratch struct {
+	fields []kv
+	elems  []*Value
+}
+
+var scratchPool = sync.Pool{
+	New: func() any {
+		return &parseScratch{
+			fields: make([]kv, 0, 64),
+			elems:  make([]*Value, 0, 64),
+		}
+	},
+}
+
+func parseNext(a arena.Arena, s string, pool *sync.Pool) (*Value, string, error) {
+	sc := pool.Get().(*parseScratch)
+	v, tail, err := sc.parseValue(a, s, 0)
+	// An incomplete parse can leave both stacks holding input and values.
+	clear(sc.fields)
+	clear(sc.elems)
+	sc.fields = sc.fields[:0]
+	sc.elems = sc.elems[:0]
+	pool.Put(sc)
+	return v, tail, err
+}
+
+func finishContainer[T any](a arena.Arena, stack *[]T, start int) []T {
+	entries := (*stack)[start:]
+	dst := arena.AllocateSlice[T](a, len(entries), len(entries))
+	copy(dst, entries)
+	clear(entries)
+	*stack = (*stack)[:start]
+	return dst
+}
+
+func (sc *parseScratch) parseValue(a arena.Arena, s string, depth int) (*Value, string, error) {
 	if len(s) == 0 {
 		return nil, s, fmt.Errorf("cannot parse empty string")
 	}
@@ -171,24 +220,29 @@ func parseValue(a arena.Arena, s string, depth int) (*Value, string, error) {
 	switch s[0] {
 	case '"':
 		// String - most common in JSON
-		ss, tail, err := parseRawString(s[1:])
+		ss, tail, plain, err := parseRawStringFast(s[1:])
 		if err != nil {
 			return nil, tail, fmt.Errorf("cannot parse string: %s", err)
 		}
 		v := arena.Allocate[Value](a)
-		v.t = TypeString
-		v.s = unescapeStringBestEffort(a, ss)
+		if plain {
+			v.t = typePlainString
+			v.s = s[:len(ss)+2]
+		} else {
+			v.t = TypeString
+			v.s = unescapeStringBestEffort(a, ss)
+		}
 		return v, tail, nil
 	case '{':
 		// Object - very common
-		v, tail, err := parseObject(a, s[1:], depth)
+		v, tail, err := sc.parseObject(a, s[1:], depth)
 		if err != nil {
 			return nil, tail, fmt.Errorf("cannot parse object: %s", err)
 		}
 		return v, tail, nil
 	case '[':
 		// Array - common
-		v, tail, err := parseArray(a, s[1:], depth)
+		v, tail, err := sc.parseArray(a, s[1:], depth)
 		if err != nil {
 			return nil, tail, fmt.Errorf("cannot parse array: %s", err)
 		}
@@ -231,37 +285,27 @@ func parseValue(a arena.Arena, s string, depth int) (*Value, string, error) {
 	}
 }
 
-func parseArray(a arena.Arena, s string, depth int) (*Value, string, error) {
+func (sc *parseScratch) parseArray(a arena.Arena, s string, depth int) (*Value, string, error) {
 	s = skipWS(s)
 	if len(s) == 0 {
 		return nil, s, fmt.Errorf("missing ']'")
 	}
 
 	if s[0] == ']' {
-		v := arena.Allocate[Value](a)
-		v.t = TypeArray
-		v.a = v.a[:0]
-		return v, s[1:], nil
+		return ArrayValue(a), s[1:], nil
 	}
 
-	arr := arena.Allocate[Value](a)
-	arr.t = TypeArray
-	arr.a = arr.a[:0]
+	start := len(sc.elems)
 	for {
 		var v *Value
 		var err error
 
 		s = skipWS(s)
-		v, s, err = parseValue(a, s, depth)
+		v, s, err = sc.parseValue(a, s, depth)
 		if err != nil {
 			return nil, s, fmt.Errorf("cannot parse array value: %s", err)
 		}
-		if arr.a == nil {
-			arr.a = arena.AllocateSlice[*Value](a, 1, 1)
-			arr.a[0] = v
-		} else {
-			arr.a = arena.SliceAppend(a, arr.a, v)
-		}
+		sc.elems = append(sc.elems, v)
 
 		s = skipWS(s)
 		if len(s) == 0 {
@@ -272,44 +316,43 @@ func parseArray(a arena.Arena, s string, depth int) (*Value, string, error) {
 			continue
 		}
 		if s[0] == ']' {
-			s = s[1:]
-			return arr, s, nil
+			arr := newContainer(a, TypeArray)
+			arr.c.a = finishContainer(a, &sc.elems, start)
+			return arr, s[1:], nil
 		}
 		return nil, s, fmt.Errorf("missing ',' after array value")
 	}
 }
 
-func parseObject(a arena.Arena, s string, depth int) (*Value, string, error) {
+func (sc *parseScratch) parseObject(a arena.Arena, s string, depth int) (*Value, string, error) {
 	s = skipWS(s)
 	if len(s) == 0 {
 		return nil, s, fmt.Errorf("missing '}'")
 	}
 
 	if s[0] == '}' {
-		v := arena.Allocate[Value](a)
-		v.t = TypeObject
-		v.o.reset()
-		return v, s[1:], nil
+		return newContainer(a, TypeObject), s[1:], nil
 	}
 
-	o := arena.Allocate[Value](a)
-	o.t = TypeObject
-	o.o.reset()
+	start := len(sc.fields)
 	for {
+		var entry kv
 		var err error
-		kv := o.o.getKV(a)
 
 		// Parse key.
 		s = skipWS(s)
 		if len(s) == 0 || s[0] != '"' {
 			return nil, s, fmt.Errorf(`cannot find opening '"" for object key`)
 		}
-		kv.k, s, err = parseRawKey(s[1:])
+		var escaped bool
+		entry.k, s, escaped, err = parseRawKey(s[1:])
 		if err != nil {
 			return nil, s, fmt.Errorf("cannot parse object key: %s", err)
 		}
-		kv.k = unescapeStringBestEffort(a, kv.k)
-		kv.keyUnescaped = true
+		if escaped {
+			entry.k = unescapeStringBestEffort(a, entry.k)
+		}
+		entry.keyUnescaped = true
 		s = skipWS(s)
 		if len(s) == 0 || s[0] != ':' {
 			return nil, s, fmt.Errorf("missing ':' after object key")
@@ -318,10 +361,11 @@ func parseObject(a arena.Arena, s string, depth int) (*Value, string, error) {
 
 		// Parse value
 		s = skipWS(s)
-		kv.v, s, err = parseValue(a, s, depth)
+		entry.v, s, err = sc.parseValue(a, s, depth)
 		if err != nil {
 			return nil, s, fmt.Errorf("cannot parse object value: %s", err)
 		}
+		sc.fields = append(sc.fields, entry)
 		s = skipWS(s)
 		if len(s) == 0 {
 			return nil, s, fmt.Errorf("unexpected end of object")
@@ -331,6 +375,8 @@ func parseObject(a arena.Arena, s string, depth int) (*Value, string, error) {
 			continue
 		}
 		if s[0] == '}' {
+			o := newContainer(a, TypeObject)
+			o.c.o.kvs = finishContainer(a, &sc.fields, start)
 			return o, s[1:], nil
 		}
 		return nil, s, fmt.Errorf("missing ',' after object value")
@@ -493,20 +539,62 @@ func unescapeStringBestEffort(a arena.Arena, s string) string {
 	return b2s(b)
 }
 
-// parseRawKey is similar to parseRawString, but is optimized
-// for small-sized keys without escape sequences.
-func parseRawKey(s string) (string, string, error) {
+// Short object keys usually need no decoding.
+func parseRawKey(s string) (key, tail string, escaped bool, err error) {
 	for i := 0; i < len(s); i++ {
-		if s[i] == '"' {
-			// Fast path.
-			return s[:i], s[i+1:], nil
-		}
-		if s[i] == '\\' {
-			// Slow path.
-			return parseRawString(s)
+		switch s[i] {
+		case '"':
+			return s[:i], s[i+1:], false, nil
+		case '\\':
+			key, tail, err = parseRawString(s)
+			return key, tail, true, err
 		}
 	}
-	return s, "", fmt.Errorf(`missing closing '"'`)
+	return s, "", false, fmt.Errorf(`missing closing '"'`)
+}
+
+// stringSpecial reports whether a word contains a quote, backslash or control byte.
+// Subtraction sets a high bit in a low byte. XOR first turns a match into zero.
+// Borrow can mark a later byte too, so only use the result to skip whole words.
+func stringSpecial(w uint64) bool {
+	const (
+		ones uint64 = 0x0101010101010101
+		high        = ones * 0x80
+	)
+	quote := w ^ (ones * '"')
+	slash := w ^ (ones * '\\')
+	controls := (w - ones*0x20) &^ w
+	quotes := (quote - ones) &^ quote
+	slashes := (slash - ones) &^ slash
+	return (controls|quotes|slashes)&high != 0
+}
+
+// Plain strings can be written between quotes without scanning them again.
+func parseRawStringFast(s string) (str, tail string, plain bool, err error) {
+	i := 0
+	if len(s) >= 8 {
+		var found bool
+		if len(s) >= 32 {
+			i, found = scanStringVector(s)
+		}
+		// A vector match is exact. Only scan words in the unexamined tail.
+		if !found {
+			for i <= len(s)-8 && !stringSpecial(binary.LittleEndian.Uint64([]byte(s[i:i+8]))) {
+				i += 8
+			}
+		}
+	}
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c == '"' {
+			return s[:i], s[i+1:], true, nil
+		}
+		if c == '\\' || c < 0x20 {
+			str, tail, err = parseRawString(s)
+			return str, tail, false, err
+		}
+	}
+	return s, "", false, fmt.Errorf(`missing closing '"'`)
 }
 
 func parseRawString(s string) (string, string, error) {
@@ -570,21 +658,15 @@ func parseRawNumber(s string) (string, string, error) {
 //
 // Object cannot be used from concurrent goroutines.
 // Use per-goroutine parsers or ParserPool instead.
-//
-// Cache-friendly layout: hot data first
 type Object struct {
-	kvs []*kv // HOT: frequently accessed - 24 bytes
-	// Total: 24 bytes - compact and cache-friendly
-}
-
-func (o *Object) reset() {
-	o.kvs = o.kvs[:0]
+	kvs []kv
 }
 
 // MarshalTo appends marshaled o to dst and returns the result.
 func (o *Object) MarshalTo(dst []byte) []byte {
 	dst = append(dst, '{')
-	for i, kv := range o.kvs {
+	for i := range o.kvs {
+		kv := &o.kvs[i]
 		if kv.keyUnescaped {
 			dst = escapeString(dst, kv.k)
 		} else {
@@ -613,12 +695,8 @@ func (o *Object) String() string {
 	return b2s(b)
 }
 
-func (o *Object) getKV(a arena.Arena) *kv {
-	if o.kvs == nil {
-		o.kvs = arena.AllocateSlice[*kv](a, 0, 1)
-	}
-	o.kvs = arena.SliceAppend(a, o.kvs, arena.Allocate[kv](a))
-	return o.kvs[len(o.kvs)-1]
+func (o *Object) appendField(a arena.Arena, entry kv) {
+	o.kvs = arena.SliceAppend(a, o.kvs, entry)
 }
 
 // unescapeKey unescapes a specific key.
@@ -637,61 +715,131 @@ func (o *Object) Len() int {
 //
 // Returns nil if the value for the given key isn't found.
 //
-// The returned value is valid until Parse is called on the Parser returned o.
+// The returned value shares the lifetime of o.
 func (o *Object) Get(key string) *Value {
 	if o == nil {
 		return nil
 	}
-	// Keys are always pre-unescaped during parsing and Object.Set,
-	// so direct comparison is sufficient.
-	for _, kv := range o.kvs {
-		if kv.k == key {
-			return kv.v
-		}
+	if i := fieldIndex(o.kvs, key); i >= 0 {
+		return o.kvs[i].v
 	}
 	return nil
+}
+
+func fieldIndex(fields []kv, key string) int {
+	for i := range fields {
+		if fields[i].k == key {
+			return i
+		}
+	}
+	return -1
+}
+
+// GetHinted looks for key at the zero-based hint, then scans from the start.
+// It ignores out-of-range hints. A hit returns the value and the position
+// after the match. A nil object or missing key returns nil and the original hint.
+//
+// With duplicate keys a matching hint can select a different occurrence from
+// [Object.Get] or [Object.Set], which use the first. To keep only the first
+// occurrence, call [DeduplicateObjectKeysRecursively] before lookup.
+func (o *Object) GetHinted(key string, hint int) (*Value, int) {
+	return o.GetHintedOr(key, hint, -1)
+}
+
+// GetHintedOr is like [Object.GetHinted] but also checks alt after hint and
+// before scanning. Both positions are zero-based. To reuse a previous hit at
+// the same key, pass its returned position minus one as alt. Out-of-range
+// positions are ignored. Either probe can select a later duplicate. A nil
+// object or missing key returns nil and hint.
+func (o *Object) GetHintedOr(key string, hint, alt int) (*Value, int) {
+	if o == nil {
+		return nil, hint
+	}
+	if o.matchesKey(key, hint) {
+		return o.kvs[hint].v, hint + 1
+	}
+	if o.matchesKey(key, alt) {
+		return o.kvs[alt].v, alt + 1
+	}
+	if i := fieldIndex(o.kvs, key); i >= 0 {
+		return o.kvs[i].v, i + 1
+	}
+	return nil, hint
+}
+
+func (o *Object) matchesKey(key string, pos int) bool {
+	return pos >= 0 && pos < len(o.kvs) && o.kvs[pos].k == key
 }
 
 // Visit calls f for each item in the o in the original order
 // of the parsed JSON.
 //
-// f cannot hold key and/or v after returning.
+// f must treat key as read-only and cannot retain key or v after returning.
 func (o *Object) Visit(f func(key []byte, v *Value)) {
 	if o == nil {
 		return
 	}
 	// Keys are always pre-unescaped during parsing and Object.Set.
-	for _, kv := range o.kvs {
-		f(s2b(kv.k), kv.v)
+	for i := range o.kvs {
+		f(s2b(o.kvs[i].k), o.kvs[i].v)
 	}
 }
 
-// Value represents any JSON value.
+// Value represents any JSON value. A shallow copy shares container storage.
+// Use [DeepCopy] with a non-nil arena for an independent copy.
 //
 // Call Type in order to determine the actual type of the JSON value.
 //
 // Value cannot be used from concurrent goroutines.
 // Use per-goroutine parsers or ParserPool instead.
-//
-// Cache-friendly layout: hot data first, compact structure
 type Value struct {
-	t Type     // HOT: accessed on every operation - 8 bytes
-	s string   // HOT: frequently accessed for strings/numbers - 16 bytes
-	a []*Value // HOT: frequently accessed for arrays - 24 bytes
-	o Object   // COLD: less frequently accessed - 25 bytes
-	// Total: 73 bytes - compact and cache-friendly
+	s string
+	c *valueContainer
+	t Type
+}
+
+// Scalars and empty arrays need neither of these slice headers.
+type valueContainer struct {
+	o Object
+	a []*Value
+}
+
+// Allocate the value and its headers together when we already know we need both.
+func newContainer(a arena.Arena, t Type) *Value {
+	c := arena.Allocate[struct {
+		v    Value
+		data valueContainer
+	}](a)
+	c.v.t = t
+	c.v.c = &c.data
+	return &c.v
+}
+
+func (v *Value) array() []*Value {
+	if v.c == nil {
+		return nil
+	}
+	return v.c.a
+}
+
+func (v *Value) setArray(a arena.Arena, elems []*Value) {
+	if v.c == nil {
+		v.c = arena.Allocate[valueContainer](a)
+	}
+	v.c.a = elems
 }
 
 // MarshalTo appends marshaled v to dst and returns the result.
 func (v *Value) MarshalTo(dst []byte) []byte {
 	switch v.t {
 	case TypeObject:
-		return v.o.MarshalTo(dst)
+		return v.c.o.MarshalTo(dst)
 	case TypeArray:
 		dst = append(dst, '[')
-		for i, vv := range v.a {
+		elems := v.array()
+		for i, vv := range elems {
 			dst = vv.MarshalTo(dst)
-			if i != len(v.a)-1 {
+			if i != len(elems)-1 {
 				dst = append(dst, ',')
 			}
 		}
@@ -699,7 +847,7 @@ func (v *Value) MarshalTo(dst []byte) []byte {
 		return dst
 	case TypeString:
 		return escapeString(dst, v.s)
-	case TypeNumber:
+	case typePlainString, TypeNumber:
 		return append(dst, v.s...)
 	case TypeTrue:
 		return append(dst, "true"...)
@@ -750,6 +898,9 @@ const (
 
 	// TypeFalse is JSON false.
 	TypeFalse Type = 6
+
+	// For a plain string, s includes the original quotes and needs no escaping.
+	typePlainString Type = 7
 )
 
 // String returns string representation of t.
@@ -770,8 +921,6 @@ func (t Type) String() string {
 	case TypeNull:
 		return "null"
 
-	// typeRawString is skipped intentionally,
-	// since it shouldn't be visible to user.
 	default:
 		panic(fmt.Errorf("BUG: unknown Value type: %d", t))
 	}
@@ -779,6 +928,9 @@ func (t Type) String() string {
 
 // Type returns the type of the v.
 func (v *Value) Type() Type {
+	if v.t == typePlainString {
+		return TypeString
+	}
 	return v.t
 }
 
@@ -796,7 +948,7 @@ func (v *Value) Exists(keys ...string) bool {
 //
 // nil is returned for non-existing keys path.
 //
-// The returned value is valid until Parse is called on the Parser returned v.
+// The returned value shares the lifetime of v.
 func (v *Value) Get(keys ...string) *Value {
 	if v == nil {
 		return nil
@@ -804,16 +956,17 @@ func (v *Value) Get(keys ...string) *Value {
 	for _, key := range keys {
 		switch v.t {
 		case TypeObject:
-			v = v.o.Get(key)
+			v = v.c.o.Get(key)
 			if v == nil {
 				return nil
 			}
 		case TypeArray:
+			elems := v.array()
 			n, err := strconv.Atoi(key)
-			if err != nil || n < 0 || n >= len(v.a) {
+			if err != nil || n < 0 || n >= len(elems) {
 				return nil
 			}
-			v = v.a[n]
+			v = elems[n]
 		default:
 			return nil
 		}
@@ -827,13 +980,13 @@ func (v *Value) Get(keys ...string) *Value {
 //
 // nil is returned for non-existing keys path or for invalid value type.
 //
-// The returned object is valid until Parse is called on the Parser returned v.
+// The returned object shares the lifetime of v.
 func (v *Value) GetObject(keys ...string) *Object {
 	v = v.Get(keys...)
 	if v == nil || v.t != TypeObject {
 		return nil
 	}
-	return &v.o
+	return &v.c.o
 }
 
 // GetArray returns array value by the given keys path.
@@ -842,13 +995,13 @@ func (v *Value) GetObject(keys ...string) *Object {
 //
 // nil is returned for non-existing keys path or for invalid value type.
 //
-// The returned array is valid until Parse is called on the Parser returned v.
+// The returned array shares the lifetime of v.
 func (v *Value) GetArray(keys ...string) []*Value {
 	v = v.Get(keys...)
 	if v == nil || v.t != TypeArray {
 		return nil
 	}
-	return v.a
+	return v.array()
 }
 
 // GetFloat64 returns float64 value by the given keys path.
@@ -924,11 +1077,19 @@ func (v *Value) GetUint64(keys ...string) uint64 {
 //
 // nil is returned for non-existing keys path or for invalid value type.
 //
-// The returned string is valid until Parse is called on the Parser returned v.
+// The returned bytes alias storage in v and must not be modified.
+// They are valid for the lifetime of v.
 func (v *Value) GetStringBytes(keys ...string) []byte {
 	v = v.Get(keys...)
 	if v == nil || v.Type() != TypeString {
 		return nil
+	}
+	return v.stringBytes()
+}
+
+func (v *Value) stringBytes() []byte {
+	if v.t == typePlainString {
+		return s2b(v.s[1 : len(v.s)-1])
 	}
 	return s2b(v.s)
 }
@@ -948,38 +1109,39 @@ func (v *Value) GetBool(keys ...string) bool {
 
 // Object returns the underlying JSON object for the v.
 //
-// The returned object is valid until Parse is called on the Parser returned v.
+// The returned object shares the lifetime of v.
 //
 // Use GetObject if you don't need error handling.
 func (v *Value) Object() (*Object, error) {
 	if v.t != TypeObject {
 		return nil, fmt.Errorf("value doesn't contain object; it contains %s", v.Type())
 	}
-	return &v.o, nil
+	return &v.c.o, nil
 }
 
 // Array returns the underlying JSON array for the v.
 //
-// The returned array is valid until Parse is called on the Parser returned v.
+// The returned array shares the lifetime of v.
 //
 // Use GetArray if you don't need error handling.
 func (v *Value) Array() ([]*Value, error) {
 	if v.t != TypeArray {
 		return nil, fmt.Errorf("value doesn't contain array; it contains %s", v.Type())
 	}
-	return v.a, nil
+	return v.array(), nil
 }
 
 // StringBytes returns the underlying JSON string for the v.
 //
-// The returned string is valid until Parse is called on the Parser returned v.
+// The returned bytes alias storage in v and must not be modified.
+// They are valid for the lifetime of v.
 //
 // Use GetStringBytes if you don't need error handling.
 func (v *Value) StringBytes() ([]byte, error) {
 	if v.Type() != TypeString {
 		return nil, fmt.Errorf("value doesn't contain string; it contains %s", v.Type())
 	}
-	return s2b(v.s), nil
+	return v.stringBytes(), nil
 }
 
 // Float64 returns the underlying JSON number for the v.
