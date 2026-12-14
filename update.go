@@ -1,6 +1,7 @@
 package astjson
 
 import (
+	"slices"
 	"strconv"
 
 	"github.com/wundergraph/go-arena"
@@ -13,10 +14,9 @@ func (o *Object) Del(key string) {
 	}
 	// Keys are always pre-unescaped during parsing and Object.Set,
 	// so direct comparison is sufficient.
-	for i, kv := range o.kvs {
-		if kv.k == key {
-			o.kvs = append(o.kvs[:i], o.kvs[i+1:]...)
-			o.kvs[:len(o.kvs)+1][len(o.kvs)] = nil // clear hidden slot for GC
+	for i := range o.kvs {
+		if o.kvs[i].k == key {
+			o.kvs = slices.Delete(o.kvs, i, i+1)
 			return
 		}
 	}
@@ -28,20 +28,21 @@ func (v *Value) Del(key string) {
 		return
 	}
 	if v.t == TypeObject {
-		v.o.Del(key)
+		v.c.o.Del(key)
 		return
 	}
 	if v.t == TypeArray {
+		elems := v.array()
 		n, err := strconv.Atoi(key)
-		if err != nil || n < 0 || n >= len(v.a) {
+		if err != nil || n < 0 || n >= len(elems) {
 			return
 		}
-		v.a = append(v.a[:n], v.a[n+1:]...)
-		v.a[:len(v.a)+1][len(v.a)] = nil // clear hidden slot for GC
+		v.c.a = slices.Delete(elems, n, n+1)
 	}
 }
 
-// Set sets (key, value) entry in the o.
+// Set sets (key, value) in o. New keys are copied into a when it is non-nil.
+// Replacing a value keeps the original key and its lifetime requirements.
 //
 // The value must be unchanged during o lifetime.
 //
@@ -52,6 +53,18 @@ func (v *Value) Del(key string) {
 // heap-allocated value onto the arena before passing it here. See the package
 // documentation section "Mixing Arena and Heap Values" for details.
 func (o *Object) Set(a arena.Arena, key string, value *Value) {
+	o.set(a, key, value, false)
+}
+
+// SetStableKey behaves like [Object.Set] but borrows a new key without copying it.
+// Keep key immutable and reachable outside the arena while o is in use.
+// The GC cannot see the reference inside arena memory. Replacing a value
+// keeps the original key.
+func (o *Object) SetStableKey(a arena.Arena, key string, value *Value) {
+	o.set(a, key, value, true)
+}
+
+func (o *Object) set(a arena.Arena, key string, value *Value, stableKey bool) {
 	if o == nil {
 		return
 	}
@@ -62,7 +75,7 @@ func (o *Object) Set(a arena.Arena, key string, value *Value) {
 	// Try substituting already existing entry with the given key.
 	for i := range o.kvs {
 		if !o.kvs[i].keyUnescaped {
-			o.unescapeKey(a, o.kvs[i])
+			o.unescapeKey(a, &o.kvs[i])
 		}
 		if o.kvs[i].k == key {
 			o.kvs[i].v = value
@@ -70,11 +83,10 @@ func (o *Object) Set(a arena.Arena, key string, value *Value) {
 		}
 	}
 
-	// Add new entry.
-	kv := o.getKV(a)
-	kv.k = arenaString(a, key)
-	kv.v = value
-	kv.keyUnescaped = true // New keys are already unescaped since they come from user input
+	if !stableKey {
+		key = arenaString(a, key)
+	}
+	o.appendField(a, kv{k: key, v: value, keyUnescaped: true})
 }
 
 // Set sets (key, value) entry in the array or object v.
@@ -85,7 +97,7 @@ func (v *Value) Set(a arena.Arena, key string, value *Value) {
 		return
 	}
 	if v.t == TypeObject {
-		v.o.Set(a, key, value)
+		v.c.o.Set(a, key, value)
 		return
 	}
 	if v.t == TypeArray {
@@ -109,8 +121,10 @@ func (v *Value) SetArrayItem(a arena.Arena, idx int, value *Value) {
 	if v == nil || v.t != TypeArray {
 		return
 	}
-	for idx >= len(v.a) {
-		v.a = arena.SliceAppend(a, v.a, valueNull)
+	elems := v.array()
+	for idx >= len(elems) {
+		elems = arena.SliceAppend(a, elems, valueNull)
 	}
-	v.a[idx] = value
+	elems[idx] = value
+	v.setArray(a, elems)
 }
