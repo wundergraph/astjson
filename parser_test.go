@@ -1656,7 +1656,7 @@ func TestObjectGetEdgeCases(t *testing.T) {
 		}
 		// Check that the specific key was unescaped
 		found := false
-		for _, kv := range v.o.kvs {
+		for _, kv := range v.GetObject().kvs {
 			if kv.k == "key\\with\\escapes" && kv.keyUnescaped {
 				found = true
 				break
@@ -2118,10 +2118,10 @@ func TestObjectMarshalToRawKey(t *testing.T) {
 	// Construct an object with a key that hasn't been unescaped (keyUnescaped=false).
 	// In this case MarshalTo should emit the raw key wrapped in quotes without escaping.
 	o := &Object{}
-	entry := &kv{
-		k:             `already\"escaped`,
-		v:             valueNull,
-		keyUnescaped:  false,
+	entry := kv{
+		k:            `already\"escaped`,
+		v:            valueNull,
+		keyUnescaped: false,
 	}
 	o.kvs = append(o.kvs, entry)
 
