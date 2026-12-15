@@ -80,6 +80,12 @@ jobs:
         run: go test -v ./...
       - name: Run tests under race detector
         run: go test -v ./... -race
+      - name: Run tests with pure Go
+        run: go test -tags=purego ./...
+      - name: Run tests with AVX2 disabled
+        env:
+          GODEBUG: cpu.avx2=off
+        run: go test ./...
 
   lint:
     name: lint
