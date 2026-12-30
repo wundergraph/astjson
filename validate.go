@@ -201,10 +201,11 @@ func validateString(s string) (string, string, error) {
 	if err != nil {
 		return rs, tail, err
 	}
+	raw := rs
 	for {
 		n := strings.IndexByte(rs, '\\')
 		if n < 0 {
-			return rs, tail, nil
+			return raw, tail, nil
 		}
 		n++
 		ch := rs[n]
